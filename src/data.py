@@ -4,6 +4,7 @@ import h5py
 from pathlib import Path
 from torch.utils.data import DataLoader, TensorDataset, BatchSampler, RandomSampler
 from scipy import ndimage
+from scipy.interpolate import RegularGridInterpolator
 
 
 def normalize_data(values: np.array) -> np.array:
@@ -69,7 +70,9 @@ class BasePINNData:
         col_dataset = TensorDataset(self.coords_col, self.pde_terms)
         col_loader = DataLoader(
             col_dataset,
-            sampler=BatchSampler(RandomSampler(col_dataset), batch_size_col, drop_last=False),
+            sampler=BatchSampler(
+                RandomSampler(col_dataset), batch_size_col, drop_last=False
+            ),
             batch_size=None,
         )
 
@@ -163,6 +166,7 @@ L_REF = 126.0  # (Referenzlänge, hier Rotordurchmesser)
 U_REF = 10.0  # (Referenzgeschwindigkeit, hier Windgeschwindigkeit vor der Turbine)
 T_REF = L_REF / U_REF  # (Referenzzeit)
 
+
 # [x,y,t], [u,v,p]
 class WakeData2Dtime(BasePINNData):
     def __init__(
@@ -173,9 +177,11 @@ class WakeData2Dtime(BasePINNData):
         n_col: int,
         device: str = "cpu",
         rng: np.random.Generator | None = None,
+        gauss_filter: bool = False,
         cone_angle: float = np.pi / 8,  # Beispiel: 45 Grad Kegelwinkel
         radius: float = 50,  # Beispiel: Radius des Kegels (920 m in x und etwa 985 m in y.)
         sampling_near_turbine: bool = True,  # Wenn True, werden die Trainingspunkte in der Nähe der Turbine gesampelt, sonst zufällig im gesamten Bereich
+        interpolation: bool = True,  # Wenn True, werden die Datenpunkte für die Trainingsdaten interpoliert, sonst werden sie direkt aus den Daten genommen
     ) -> None:
         super().__init__(device=device, rng=rng)
         self.data_dir = Path(data_dir)
@@ -186,6 +192,8 @@ class WakeData2Dtime(BasePINNData):
         self.cone_angle = cone_angle
         self.radius = radius
         self.sampling_near_turbine = sampling_near_turbine
+        self.gauss_filter = gauss_filter
+        self.interpolation = interpolation
 
         self._load_data()
 
@@ -206,7 +214,9 @@ class WakeData2Dtime(BasePINNData):
         """Auswertungs-Batch über das ganze x-y-Gitter, nur für die Zeitschritte t_ids."""
         sl = (slice(None), slice(None), t_ids)
         return self._make_batch(
-            coords=np.column_stack([self.X[sl].ravel(), self.Y[sl].ravel(), self.T[sl].ravel()]),
+            coords=np.column_stack(
+                [self.X[sl].ravel(), self.Y[sl].ravel(), self.T[sl].ravel()]
+            ),
             targets=np.column_stack([u[sl].ravel(), v[sl].ravel(), p[sl].ravel()]),
             grid_shape=(self.X.shape[0], self.X.shape[1], len(t_ids)),
         )
@@ -217,8 +227,6 @@ class WakeData2Dtime(BasePINNData):
         t_snap_f, force = self._load_snapshots("force")
         t_snap_visc, visc = self._load_snapshots("sgsviscosity")
 
-
-
         with h5py.File(self.data_dir / "velocity_t0001.h5", "r") as data_file:
             x = np.asarray(data_file["xcoor"], dtype=np.float32)
             y = np.asarray(data_file["ycoor"], dtype=np.float32)
@@ -226,19 +234,22 @@ class WakeData2Dtime(BasePINNData):
         n_t = len(t)
         t_idx = np.arange(n_t)  # Indexe der Zeitschritte, die wir verwenden
 
-         # gauß filter um kleine turbulenzen zu glätten
-        dx, dy = np.diff(x).mean(), np.diff(y).mean()
-        sig_m = 20.0  # gewünschte Glättung in Metern
-        sigma = (0, sig_m / dy, sig_m / dx, 0)
-        vel = ndimage.gaussian_filter(vel, sigma=sigma)  # nur in x,y glätten
-        pres = ndimage.gaussian_filter(pres, sigma=sigma)  # nur in x,y glätten
-        visc = ndimage.gaussian_filter(visc, sigma=sigma)  # nur in x,y glätten
-        force = ndimage.gaussian_filter(force, sigma=sigma)  # nur in x,y glätten
+        if self.gauss_filter:
+            # gauß filter um kleine turbulenzen zu glätten
+            dx, dy = np.diff(x).mean(), np.diff(y).mean()
+            sig_m = 20.0  # gewünschte Glättung in Metern
+            sigma = (0, sig_m / dy, sig_m / dx, 0)
+            vel = ndimage.gaussian_filter(vel, sigma=sigma)  # nur in x,y glätten
+            pres = ndimage.gaussian_filter(pres, sigma=sigma)  # nur in x,y glätten
+            visc = ndimage.gaussian_filter(visc, sigma=sigma)  # nur in x,y glätten
+            force = ndimage.gaussian_filter(force, sigma=sigma)  # nur in x,y glätten
 
         # zwischenschritte auslassen, für validierung und test
         val_t = t_idx[5::10]  # alle 10 Zeitschritte ab dem 5. für Validierung
         test_t = t_idx[9::10]  # alle 10 Zeitschritte ab dem 9. für Test
-        train_t = np.setdiff1d(t_idx, np.concatenate([val_t, test_t]))  # Rest für Training
+        train_t = np.setdiff1d(
+            t_idx, np.concatenate([val_t, test_t])
+        )  # Rest für Training
 
         with h5py.File(self.data_dir / "force_t0001.h5", "r") as f:
             x_force = np.asarray(f["xcoor"], dtype=np.float32)
@@ -303,7 +314,6 @@ class WakeData2Dtime(BasePINNData):
             assert n == 15, f"Erwartet 15 Turbinen, gefunden {n}."
             centers = ndimage.center_of_mass(F_mag, labels, range(1, n + 1))
 
-
             cone_mask = np.zeros_like(F_mag, dtype=bool)
             for center in centers:
                 center_y, center_x = int(center[0]), int(center[1])
@@ -324,17 +334,21 @@ class WakeData2Dtime(BasePINNData):
             idx = self.rng.choice(len(xs), size=self.n_train, replace=False)
             # -> xs[idx], ys[idx]
             x_data, y_data = xs[idx], ys[idx]
-            t_data = self.rng.choice(
-                train_t, size=self.n_train
-            )
+            t_data = self.rng.choice(train_t, size=self.n_train)
 
             # sample collocation points also around turbine
-            rotor = ndimage.binary_dilation(mask, iterations = 3)  # erweitere die Maske um die Turbine herum
-            ys_r , xs_r = np.where(rotor)
+            rotor = ndimage.binary_dilation(
+                mask, iterations=3
+            )  # erweitere die Maske um die Turbine herum
+            ys_r, xs_r = np.where(rotor)
             n_rot = int(0.2 * self.n_col)  # 20% der Punkte in der Nähe der Turbine
             i = self.rng.integers(0, len(xs_r), size=n_rot)
-            x_col = np.concatenate([self.rng.integers(0, len(x), size=self.n_col - n_rot), xs_r[i]])
-            y_col = np.concatenate([self.rng.integers(0, len(y), size=self.n_col - n_rot), ys_r[i]])
+            x_col = np.concatenate(
+                [self.rng.integers(0, len(x), size=self.n_col - n_rot), xs_r[i]]
+            )
+            y_col = np.concatenate(
+                [self.rng.integers(0, len(y), size=self.n_col - n_rot), ys_r[i]]
+            )
             t_col = self.rng.choice(train_t, size=self.n_col)
 
         else:
@@ -342,26 +356,65 @@ class WakeData2Dtime(BasePINNData):
             y_data = self.rng.integers(0, len(y), size=self.n_train)
             t_data = self.rng.choice(train_t, size=self.n_train)
 
-            x_col = self.rng.integers(0, len(x), size=self.n_col)
-            y_col = self.rng.integers(0, len(y), size=self.n_col)
-            t_col = self.rng.choice(train_t, size=self.n_col)
+            if self.interpolation:
+                x_col = self.rng.random(size=self.n_col) * len(x)
+                y_col = self.rng.random(size=self.n_col) * len(y)
+                t_col = self.rng.choice(train_t, size=self.n_col)
 
-        self._build_tensors(
-            coords_col=np.column_stack([x_norm[x_col], y_norm[y_col], t_norm[t_col]]),
-            coords_data=np.column_stack(
-                [x_norm[x_data], y_norm[y_data], t_norm[t_data]]
-            ),
-            targets_data=np.column_stack(
-                [u_true[x_data, y_data, t_data], v_true[x_data, y_data, t_data]]
-            ),
-            pde_terms=np.column_stack(
-                [
-                    force_x[x_col, y_col, t_col],
-                    force_y[x_col, y_col, t_col],
-                    visc[x_col, y_col, t_col],
-                ]
-            ),
-        )
+                x_norm_intp = RegularGridInterpolator(x_col, x_norm, method="linear")
+                y_norm_intp = RegularGridInterpolator(y_col, y_norm, method="linear")
+                force_x_intp = RegularGridInterpolator(
+                    (x_col, y_col), force_x, method="linear"
+                )
+                force_y_intp = RegularGridInterpolator(
+                    (x_col, y_col), forde_y, method="linear"
+                )
+                visc_intp = RegularGridInterpolator(
+                    (x_col, y_col), visc, method="linear"
+                )
+
+                self._build_tensors(
+                    coords_col=np.column_stack(
+                        [x_norm_intp[x_col], y_norm_intp[y_col], t_norm[t_col]]
+                    ),
+                    coords_data=np.column_stack(
+                        [x_norm[x_data], y_norm[y_data], t_norm[t_data]]
+                    ),
+                    targets_data=np.column_stack(
+                        [u_true[x_data, y_data, t_data], v_true[x_data, y_data, t_data]]
+                    ),
+                    pde_terms=np.column_stack(
+                        [
+                            force_x_intp[x_col, y_col, t_col],
+                            force_y_intp[x_col, y_col, t_col],
+                            visc_intp[x_col, y_col, t_col],
+                        ]
+                    ),
+                )
+
+            else:
+                x_col = self.rng.integers(0, len(x), size=self.n_col)
+                y_col = self.rng.integers(0, len(y), size=self.n_col)
+                t_col = self.rng.choice(train_t, size=self.n_col)
+
+                self._build_tensors(
+                    coords_col=np.column_stack(
+                        [x_norm[x_col], y_norm[y_col], t_norm[t_col]]
+                    ),
+                    coords_data=np.column_stack(
+                        [x_norm[x_data], y_norm[y_data], t_norm[t_data]]
+                    ),
+                    targets_data=np.column_stack(
+                        [u_true[x_data, y_data, t_data], v_true[x_data, y_data, t_data]]
+                    ),
+                    pde_terms=np.column_stack(
+                        [
+                            force_x[x_col, y_col, t_col],
+                            force_y[x_col, y_col, t_col],
+                            visc[x_col, y_col, t_col],
+                        ]
+                    ),
+                )
 
         # Validierung (Modellauswahl) und Test (finaler Vergleich) auf zurückgehaltenen Zeitschritten
         self.val_t, self.test_t, self.train_t = val_t, test_t, train_t
