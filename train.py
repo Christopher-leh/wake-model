@@ -42,7 +42,7 @@ if __name__ == "__main__":
         "cone_angle": np.pi / 8,  # Beispiel: 45 Grad Kegelwinkel
         "radius": 50,  # Beispiel: Radius des Kegels (920 m in x und etwa 985 m in y.)
         "sampling_near_turbine": True,  # Wenn True, werden die Trainingspunkte in der Nähe der Turbine gesampelt, sonst zufällig im gesamten Bereich
-        "gauss_filter": False,  # Wenn True, wird ein Gauß-Filter auf die Trainingsdaten angewendet, um Rauschen zu reduzieren
+        "gauss_filter": True,  # Wenn True, wird ein Gauß-Filter auf die Trainingsdaten angewendet, um Rauschen zu reduzieren
         "interpolation": True,  # Wenn True, werden die Trainingsdaten auf ein feineres Gitter interpoliert
         "rotor_col_frac": 0.2,  # Anteil der collocation points in der Nähe der Turbine
         "monitor": "val_nrmse_uv",  # Validierungsmetrik für das beste Modell
