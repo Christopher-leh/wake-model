@@ -182,6 +182,7 @@ class WakeData2Dtime(BasePINNData):
         radius: float = 50,  # Beispiel: Radius des Kegels (920 m in x und etwa 985 m in y.)
         sampling_near_turbine: bool = True,  # Wenn True, werden die Trainingspunkte in der Nähe der Turbine gesampelt, sonst zufällig im gesamten Bereich
         interpolation: bool = True,  # Wenn True, werden die Datenpunkte für die Trainingsdaten interpoliert, sonst werden sie direkt aus den Daten genommen
+        rotor_col_frac : float = 0.2
     ) -> None:
         super().__init__(device=device, rng=rng)
         self.data_dir = Path(data_dir)
@@ -194,6 +195,7 @@ class WakeData2Dtime(BasePINNData):
         self.sampling_near_turbine = sampling_near_turbine
         self.gauss_filter = gauss_filter
         self.interpolation = interpolation
+        self.rotor_col_frac = rotor_col_frac
 
         self._load_data()
 
@@ -234,6 +236,8 @@ class WakeData2Dtime(BasePINNData):
         n_t = len(t)
         t_idx = np.arange(n_t)  # Indexe der Zeitschritte, die wir verwenden
 
+
+        vel_raw, pres_raw = vel.copy(), pres.copy()  # für Vergleich mit den rohen Daten
         if self.gauss_filter:
             # gauß filter um kleine turbulenzen zu glätten
             dx, dy = np.diff(x).mean(), np.diff(y).mean()
@@ -297,23 +301,25 @@ class WakeData2Dtime(BasePINNData):
         force_y = force_dim[:, :, :, 1].T
         visc = visc_dim[:, :, :, 0].T
 
-        self.true_dict = {"u": u_true, "v": v_true, "p": p_true}
+        u_eval = (vel_raw[:, :, :, 0] / U_REF).T
+        v_eval = (vel_raw[:, :, :, 1] / U_REF).T
+        p_eval = (pres_raw[:, :, :, 0] / U_REF**2).T
+        self.true_dict = {"u": u_eval, "v": v_eval, "p": p_eval}
 
-        # hier überlegen wie daten gesamplet werden, dass sie auch im wake liegen, vielleicht doch wie lidar daten samplen
-        # dafür noch funktion schreiben die les daten in lidar daten umwandelt. also strahlen ausgehend von gondeln nach vorne
-        # maximum der kraft ist standort der turbine
 
-        # Verwende den sample range, um die Datenpunkte zu wählen
-        if self.sampling_near_turbine:
-            F_mag = (
+
+        # Rotormaske, wo sind die Turbinen? 
+        F_mag = (
                 np.mean(force_pad[:, :, :, 0], axis=0) ** 2
                 + np.mean(force_pad[:, :, :, 1], axis=0) ** 2
-            )  # |F| in (y, x), evtl. über t gemittelt
-            mask = F_mag > 0.05 * F_mag.max()  # Schwellwert, z.B. ein paar Prozent
-            labels, n = ndimage.label(mask)  # n sollte 15 sein
-            assert n == 15, f"Erwartet 15 Turbinen, gefunden {n}."
-            centers = ndimage.center_of_mass(F_mag, labels, range(1, n + 1))
+                    )  # |F| in (y, x), evtl. über t gemittelt
+        mask = F_mag > 0.05 * F_mag.max()  # Schwellwert, z.B. ein paar Prozent
+        labels, n = ndimage.label(mask)  # n sollte 15 sein
+        assert n == 15, f"Erwartet 15 Turbinen, gefunden {n}."
 
+        # Datenpunkte: Kegel vor den Turbinen(~LIDAR) oder zufällig
+        if self.sampling_near_turbine:
+            centers = ndimage.center_of_mass(F_mag, labels, range(1, n + 1))
             cone_mask = np.zeros_like(F_mag, dtype=bool)
             for center in centers:
                 center_y, center_x = int(center[0]), int(center[1])
@@ -334,89 +340,76 @@ class WakeData2Dtime(BasePINNData):
             idx = self.rng.choice(len(xs), size=self.n_train, replace=False)
             # -> xs[idx], ys[idx]
             x_data, y_data = xs[idx], ys[idx]
-            t_data = self.rng.choice(train_t, size=self.n_train)
 
-            # sample collocation points also around turbine
-            rotor = ndimage.binary_dilation(
-                mask, iterations=3
-            )  # erweitere die Maske um die Turbine herum
-            ys_r, xs_r = np.where(rotor)
-            n_rot = int(0.2 * self.n_col)  # 20% der Punkte in der Nähe der Turbine
-            i = self.rng.integers(0, len(xs_r), size=n_rot)
-            x_col = np.concatenate(
-                [self.rng.integers(0, len(x), size=self.n_col - n_rot), xs_r[i]]
-            )
-            y_col = np.concatenate(
-                [self.rng.integers(0, len(y), size=self.n_col - n_rot), ys_r[i]]
-            )
-            t_col = self.rng.choice(train_t, size=self.n_col)
 
         else:
             x_data = self.rng.integers(0, len(x), size=self.n_train)
             y_data = self.rng.integers(0, len(y), size=self.n_train)
-            t_data = self.rng.choice(train_t, size=self.n_train)
+        t_data = self.rng.choice(train_t, size=self.n_train)
 
-            if self.interpolation:
-                x_col = self.rng.random(size=self.n_col) * len(x)
-                y_col = self.rng.random(size=self.n_col) * len(y)
-                t_col = self.rng.choice(train_t, size=self.n_col)
 
-                x_norm_intp = RegularGridInterpolator(x_col, x_norm, method="linear")
-                y_norm_intp = RegularGridInterpolator(y_col, y_norm, method="linear")
-                force_x_intp = RegularGridInterpolator(
-                    (x_col, y_col), force_x, method="linear"
-                )
-                force_y_intp = RegularGridInterpolator(
-                    (x_col, y_col), forde_y, method="linear"
-                )
-                visc_intp = RegularGridInterpolator(
-                    (x_col, y_col), visc, method="linear"
-                )
 
-                self._build_tensors(
-                    coords_col=np.column_stack(
-                        [x_norm_intp[x_col], y_norm_intp[y_col], t_norm[t_col]]
-                    ),
-                    coords_data=np.column_stack(
-                        [x_norm[x_data], y_norm[y_data], t_norm[t_data]]
-                    ),
-                    targets_data=np.column_stack(
-                        [u_true[x_data, y_data, t_data], v_true[x_data, y_data, t_data]]
-                    ),
-                    pde_terms=np.column_stack(
-                        [
-                            force_x_intp[x_col, y_col, t_col],
-                            force_y_intp[x_col, y_col, t_col],
-                            visc_intp[x_col, y_col, t_col],
-                        ]
-                    ),
-                )
+        
 
-            else:
-                x_col = self.rng.integers(0, len(x), size=self.n_col)
-                y_col = self.rng.integers(0, len(y), size=self.n_col)
-                t_col = self.rng.choice(train_t, size=self.n_col)
+        # sample collocation points also around turbine
+        rotor = ndimage.binary_dilation(mask, iterations=3)  # erweitere die Maske um die Turbine herum
+        ys_r, xs_r = np.where(rotor)
+        n_rot = int(self.rotor_col_frac * self.n_col)  # 20% der Punkte in der Nähe der Turbine
+        n_uni = self.n_col - n_rot  # Rest der Punkte zufällig im Bereich
+        i_rot = self.rng.integers(0, len(xs_r), size=n_rot)
+        t_col = self.rng.choice(train_t, size=self.n_col)
+        
+            
+        if self.interpolation:
+            hx = x_norm[1] - x_norm[0]
+            hy = y_norm[1] - y_norm[0]
+            xc = np.concatenate([
+                self.rng.uniform(-1, 1, n_uni),                                    # gleichverteilt
+                x_norm[xs_r[i_rot]] + self.rng.uniform(-hx / 2, hx / 2, n_rot),     # Rotorzelle + Wackeln
+            ])
+            yc = np.concatenate([
+                self.rng.uniform(-1, 1, n_uni),
+                y_norm[ys_r[i_rot]] + self.rng.uniform(-hy / 2, hy / 2, n_rot),
+            ])
+            coords_col = np.column_stack(
+                [np.clip(xc, -1, 1), np.clip(yc, -1, 1), t_norm[t_col]]
+            )
 
-                self._build_tensors(
-                    coords_col=np.column_stack(
-                        [x_norm[x_col], y_norm[y_col], t_norm[t_col]]
-                    ),
-                    coords_data=np.column_stack(
-                        [x_norm[x_data], y_norm[y_data], t_norm[t_data]]
-                    ),
-                    targets_data=np.column_stack(
-                        [u_true[x_data, y_data, t_data], v_true[x_data, y_data, t_data]]
-                    ),
-                    pde_terms=np.column_stack(
-                        [
-                            force_x[x_col, y_col, t_col],
-                            force_y[x_col, y_col, t_col],
-                            visc[x_col, y_col, t_col],
-                        ]
-                    ),
-                )
+            grid = (x_norm, y_norm, t_norm)
+            force_method = "linear" if self.gauss_filter else "nearest"
+            f_x = RegularGridInterpolator(grid, force_x, method=force_method)(coords_col)
+            f_y = RegularGridInterpolator(grid, force_y, method=force_method)(coords_col)
+            nu_t = RegularGridInterpolator(grid, visc, method="linear")(coords_col)
+        else:
+            x_col = np.concatenate([self.rng.integers(0, len(x), size=n_uni), xs_r[i_rot]])
+            y_col = np.concatenate([self.rng.integers(0, len(y), size=n_uni), ys_r[i_rot]])
+            coords_col = np.column_stack([x_norm[x_col], y_norm[y_col], t_norm[t_col]])
+            f_x = force_x[x_col, y_col, t_col]
+            f_y = force_y[x_col, y_col, t_col]
+            nu_t = visc[x_col, y_col, t_col]
+
+        
+        self._build_tensors(
+                        coords_col=np.column_stack(
+                            [x_norm[x_col], y_norm[y_col], t_norm[t_col]]
+                        ),
+                        coords_data=np.column_stack(
+                            [x_norm[x_data], y_norm[y_data], t_norm[t_data]]
+                        ),
+                        targets_data=np.column_stack(
+                            [u_true[x_data, y_data, t_data], v_true[x_data, y_data, t_data]]
+                        ),
+                        pde_terms=np.column_stack(
+                            [
+                                force_x[x_col, y_col, t_col],
+                                force_y[x_col, y_col, t_col],
+                                visc[x_col, y_col, t_col],
+                            ]
+                        ),
+                    )
+
 
         # Validierung (Modellauswahl) und Test (finaler Vergleich) auf zurückgehaltenen Zeitschritten
         self.val_t, self.test_t, self.train_t = val_t, test_t, train_t
-        self.test_batch = self._grid_batch(test_t, u_true, v_true, p_true)
-        self.val_batch = self._grid_batch(val_t, u_true, v_true, p_true)
+        self.test_batch = self._grid_batch(test_t, u_eval, v_eval, p_eval)
+        self.val_batch = self._grid_batch(val_t, u_eval, v_eval, p_eval)

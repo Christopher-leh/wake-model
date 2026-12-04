@@ -42,6 +42,9 @@ if __name__ == "__main__":
         "cone_angle": np.pi / 8,  # Beispiel: 45 Grad Kegelwinkel
         "radius": 50,  # Beispiel: Radius des Kegels (920 m in x und etwa 985 m in y.)
         "sampling_near_turbine": True,  # Wenn True, werden die Trainingspunkte in der Nähe der Turbine gesampelt, sonst zufällig im gesamten Bereich
+        "gauss_filter": False,  # Wenn True, wird ein Gauß-Filter auf die Trainingsdaten angewendet, um Rauschen zu reduzieren
+        "interpolation": True,  # Wenn True, werden die Trainingsdaten auf ein feineres Gitter interpoliert
+        "rotor_col_frac": 0.2,  # Anteil der collocation points in der Nähe der Turbine
         "monitor": "val_nrmse_uv",  # Validierungsmetrik für das beste Modell
     }
 
@@ -56,7 +59,9 @@ if __name__ == "__main__":
     print(f"Ergebnisse werden gespeichert in: {run_dir}")
 
     # 2. Daten + Problem je nach Datensatz
-    model_kwargs = dict(out_dim=3, hidden_dim=config["hidden_dim"], num_layers=config["num_layers"])
+    model_kwargs = dict(
+        out_dim=3, hidden_dim=config["hidden_dim"], num_layers=config["num_layers"]
+    )
 
     if config["dataset"] == "wake_2d":
         data = WakeData2D(
@@ -86,6 +91,9 @@ if __name__ == "__main__":
             cone_angle=config["cone_angle"],
             radius=config["radius"],
             sampling_near_turbine=config["sampling_near_turbine"],
+            gauss_filter=config["gauss_filter"],
+            interpolation=config["interpolation"],
+            rotor_col_frac=config["rotor_col_frac"],
         )
         model = Pinn2D(in_dim=3, **model_kwargs).to(device)
         problem = NS2DtimePINN(
@@ -128,37 +136,57 @@ if __name__ == "__main__":
     )
 
     # 4. Letztes Modell und Verläufe speichern
-    trainer.save_checkpoint("model.pt", trainer.last_epoch, trainer.history["total"][-1])
-    (run_dir / "history.json").write_text(json.dumps({
-        "train": trainer.history,
-        "val": trainer.val_history,
-        "lr": trainer.lr_history,
-        "last_epoch": trainer.last_epoch,
-        "stopped_early": trainer.stopped_early,
-    }))
+    trainer.save_checkpoint(
+        "model.pt", trainer.last_epoch, trainer.history["total"][-1]
+    )
+    (run_dir / "history.json").write_text(
+        json.dumps(
+            {
+                "train": trainer.history,
+                "val": trainer.val_history,
+                "lr": trainer.lr_history,
+                "last_epoch": trainer.last_epoch,
+                "stopped_early": trainer.stopped_early,
+            }
+        )
+    )
     plot_loss_history(trainer.history, save_path=run_dir / "loss_curve.png")
 
     # 5. Bestes Modell laden und EINMAL auf dem Test-Batch auswerten
-    best = torch.load(run_dir / "best_model.pt", map_location=device, weights_only=False)
+    best = torch.load(
+        run_dir / "best_model.pt", map_location=device, weights_only=False
+    )
     model.load_state_dict(best["model_state_dict"])
     model.eval()
     test_metrics = problem.evaluate(data.test_batch)
     print(f"\nTEST (bestes Modell, Epoch {best['epoch']}):")
     for kind in ["nrmse", "l2"]:
-        print(f"  {kind:5s} " + "  ".join(f"{n} {test_metrics[f'val_{kind}_{n}']:.2%}" for n in "uvp"))
-    (run_dir / "test_metrics.json").write_text(json.dumps({
-        "test_metrics": test_metrics,
-        "best_epoch": best["epoch"],
-        "best_val_metric": trainer.best_metric,
-        "monitor": config["monitor"],
-    }, indent=2))
+        print(
+            f"  {kind:5s} "
+            + "  ".join(f"{n} {test_metrics[f'val_{kind}_{n}']:.2%}" for n in "uvp")
+        )
+    (run_dir / "test_metrics.json").write_text(
+        json.dumps(
+            {
+                "test_metrics": test_metrics,
+                "best_epoch": best["epoch"],
+                "best_val_metric": trainer.best_metric,
+                "monitor": config["monitor"],
+            },
+            indent=2,
+        )
+    )
 
     # 6. Plots mit dem besten Modell
     if config["dataset"] == "wake_2dtime":
         plot_time_slices(
             model,
             data,
-            [data.train_t[0], data.val_t[2], data.test_t[4]],  # je ein Train-, Val-, Test-Zeitschritt
+            [
+                data.train_t[0],
+                data.val_t[2],
+                data.test_t[4],
+            ],  # je ein Train-, Val-, Test-Zeitschritt
             device=device,
             save_prefix=run_dir / "pinn_eval",
         )
@@ -166,7 +194,10 @@ if __name__ == "__main__":
     elif config["dataset"] == "wake_2d":
         with torch.no_grad():
             preds = model(data.test_batch["coords"]).cpu().numpy()
-        pred_dict = {name: preds[:, i].reshape(data.X.shape) for i, name in enumerate(["u", "v", "p"])}
+        pred_dict = {
+            name: preds[:, i].reshape(data.X.shape)
+            for i, name in enumerate(["u", "v", "p"])
+        }
 
         plot_comparison_and_residuals(
             data.X_phys,
