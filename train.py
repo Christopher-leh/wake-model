@@ -7,6 +7,8 @@ from pathlib import Path
 import numpy as np
 import torch
 
+import sys
+
 from src.models import Pinn2D
 from src.problems import NS2DPINN, NS2DtimePINN
 from src.trainer import Trainer
@@ -32,15 +34,15 @@ if __name__ == "__main__":
         "num_layers": 8,
         "lr": 1e-3,
         "lr_end": 1e-5,
-        "epochs": 20000,
-        "batch_size_col": 4000,
+        "epochs": 2000,
+        "batch_size_col": 2000,
         "batch_size_data": None,  # None = alle Datenpunkte auf einmal verwenden
-        "seed": 42,
+        "seed": int(sys.argv[1]) if len(sys.argv) > 1 else 42,  #in terminal übergeben
         "z_index": 17,
-        "n_train": 5000,
+        "n_train": 2000,
         "n_col": 100000,
         "cone_angle": np.pi / 8,  # Beispiel: 45 Grad Kegelwinkel
-        "radius": 50,  # Beispiel: Radius des Kegels (920 m in x und etwa 985 m in y.)
+        "radius": 20,  # Beispiel: Radius 50 des Kegels (920 m in x und etwa 985 m in y.)
         "sampling_near_turbine": True,  # Wenn True, werden die Trainingspunkte in der Nähe der Turbine gesampelt, sonst zufällig im gesamten Bereich
         "gauss_filter": True,  # Wenn True, wird ein Gauß-Filter auf die Trainingsdaten angewendet, um Rauschen zu reduzieren
         "interpolation": True,  # Wenn True, werden die Trainingsdaten auf ein feineres Gitter interpoliert
@@ -53,7 +55,7 @@ if __name__ == "__main__":
 
     # Ein Ordner pro Lauf: Modell, Config und Plots liegen zusammen, nichts wird überschrieben
     timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    run_dir = Path("runs") / f"{timestamp}_{config['dataset']}"
+    run_dir = Path("runs") / f"{timestamp}_{config['dataset']}_s{config['seed']}"
     run_dir.mkdir(parents=True)
     (run_dir / "config.json").write_text(json.dumps(config, indent=2))
     print(f"Ergebnisse werden gespeichert in: {run_dir}")
