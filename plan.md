@@ -1,3 +1,86 @@
+# Projektabschluss (Stand 20.12., nach Datencheck überarbeitet)
+
+Ziel: Das Projekt abschließen. Drei Themen: den Fehler hinter der letzten Spalte verstehen, die Daten realistischer machen, Rand- und Anfangsbedingungen. Alles andere (3D, VPINN, Operatoren) gehört zur Masterarbeit.
+
+## Geprüfte Fakten (aus den LES-Daten, z = 87,5 m)
+| Frage | Ergebnis | Folge |
+|---|---|---|
+| Zeitschritt | Snapshots 1, 3, …, 239, also 120 Stück mit 1 s Abstand. Advektion ≈ 9,6 m/s bestätigt das. | `dt = 0.5` in `data.py` ist richtig (pro Index), `u_t` stimmt. Das Fenster ist 119 s lang, nicht 60 s. |
+| Reichweite der Information | ≈ 1100 m im Fenster. Korrelation entlang der Strömung: 0,86 nach 10 s, 0,58 nach 30 s, 0,30 nach 60 s. | Nur die ersten ≈ 30 s (≈ 300 m) sind gut verwertbar. |
+| Letzte Spalte | x = 15 883 (Spalten bei 12 355, 13 237, 14 119, 15 001, 15 883), Gebiet endet bei 16 519. | Dahinter liegen nur 636 m. |
+| y periodisch? | Nein. Korrelation Rand zu Rand −0,24, zwischen Nachbarzeilen 0,82. | Keine sin/cos-Features in y. Die Seiten sind offene Ränder. |
+| 2D-Divergenz der gefilterten Daten | Mittleres Quadrat 2,8e-2, beim Netz ≈ 6e-4. | Das Netz ist viel divergenzärmer als die Wahrheit. |
+| Gaußfilter (20 m) gegen rohes Feld | Rel. L2: u 4,3 %, v 35 %. | So groß ist der Fehler auch bei perfektem Lernen der gefilterten Felder. |
+
+## Befunde aus Lauf 2026-11-25_18-39-01
+Der Ordner liegt nicht auf diesem Rechner, nur Screenshots. Test: u 7,5 %, v 79 %, p 302 % (Rel. L2).
+
+- **u:** Der Fehler wächst ab x ≈ 15 500. Unten rechts ist er vor allem ein **falsch liegender Nachlauf**: In der Wahrheit liegt er bei y ≈ 180–270 (u ≈ 0,65–0,75), bei y ≈ 300–380 ist es schnell (u ≈ 1,0–1,1). Das Netz zieht ihn gerade hinter dem Rotor (y ≈ 320) weiter.
+- **v:** Das Netz lernt nur die Ablenkung an den Rotoren. Der Filter erklärt nur einen kleinen Teil der 79 %.
+- **p:** Die Rampe fällt stufenweise an jeder Rotorspalte. Mittlerer Schub: 7,4e-3 pro D. Steigung der wahren Druckrampe: 0,9e-3. Für 302 % Fehler braucht es zusätzlich ≈ 6,5e-3, zusammen also ziemlich genau der Schub. Das Netz gleicht den Schub offenbar fast ganz über den Druck aus.
+- **In den Daten** bremst der Schub dagegen die Strömung: Das Ebenenmittel von u fällt von 11,2 auf 9,7 m/s, die Konvektion trägt 4,3e-3.
+- **Konvergenz:** Der Lauf endet bei ≈ 2130 Epochen, `best_epoch` = 2000. Die Verluste fallen noch.
+
+## 1. Druckrampe: 2D-Kontinuität als Verdächtige
+**Hypothese:** Bremst ein Rotor die Strömung, weicht in 3D Luft nach oben aus (w). Mit erzwungenem u_x + v_y = 0 geht das nicht, das Ebenenmittel von u kann kaum sinken. Der Schub landet im Druck.
+
+**Test:** drei Läufe mit `pde_weight_cont` = 1 / 0,1 / 0, sonst gleich.
+- **Dafür spricht:** Die Rampe wird flacher und das Ebenenmittel von u fällt stromab wie in den Daten.
+- **Dagegen spricht:** Die Rampe bleibt. Dann liegt es an fehlenden Randbedingungen oder Termen.
+- Neue Diagnose pro Lauf: lineare Steigung von p in x und Ebenenmittel von u über x, jeweils gegen die Wahrheit.
+
+**Kein trainierbares konstantes F_x:** Es ist mit einer linearen Druckrampe austauschbar (nur p_x − F_x zählt, Druckdaten gibt es nicht). Der fehlende mittlere Impuls (Mittel von R1 = 1,2e-3 pro D) erklärt zudem nur etwa ein Fünftel der Rampe.
+
+## 2. Fehler hinter der letzten Spalte
+**Hypothese:** Die seitliche Lage des Nachlaufs ist dort kaum beobachtbar. Zu Beginn ist keine Information da, später ist sie alt.
+
+**Anteil hinter der letzten Spalte (x > 15 900), den Information aus den Kegeln erreicht hat** (Kegel mit radius 20, 9,6 m/s):
+
+| t | y 250–380 | alle y |
+|---|---|---|
+| 0 s | 0 % | 0 % |
+| 20 s | 13 % | 3 % |
+| 40 s | 45 % | 14 % |
+| 60 s | 75 % | 27 % |
+| 80 s | 99 % | 40 % |
+
+- **Hovmöller-Plot** von |u_pred − u_true| über (x, t), einmal für y 250–380 und einmal für y < 600. Zusätzlich u_true und u_pred selbst plotten, dann sieht man den versetzten Nachlauf.
+- **Erwartung:** Im Band y 250–380 sinkt der Fehler hinter der letzten Spalte ab t ≈ 40–80 s. Bleibt er hoch, reicht „nicht beobachtbar“ als Erklärung nicht.
+- **Einflussmaske mit Alter:** Kegelpunkte mit 9,6 m/s verschieben, vorwärts und rückwärts in der Zeit. Fehler getrennt angeben für: Alter ≤ 30 s / älter / nie erreicht.
+
+## 3. Daten realistischer machen
+Jeweils als Variante neben der alten (`sampling = "cone" | "beams" | "random"`), immer nur eine Änderung:
+1. **Feste Strahlen in Metern:** 13 Azimutwinkel über 42°, Messpunkte von 30 bis 550 m alle 30 m (18 pro Strahl). Ein Strahl pro Snapshot, ein Scan dauert damit 13 s. Das sind 15 × 18 = 270 Punkte pro Snapshot, rund 26 000 über die 96 Trainingszeitpunkte. Alle Punkte liegen im Gebiet, kein Strahl erreicht einen fremden Rotor (Spaltenabstand 882 m).
+2. **Rohdaten statt gefilterter Ziele.** Optional über ≈ 30 m entlang des Strahls mitteln.
+3. **Rauschen** 0,1–0,2 m/s.
+4. **Nur die Geschwindigkeit entlang des Strahls** (Gl. 4) statt (u, v).
+5. **Optional: Kraft aus Schub statt aus dem LES-Feld.** Ohne das die Ergebnisse als Obergrenze kennzeichnen.
+
+## 4. Rand- und Anfangsbedingungen
+- **Einlass (x_min):** u und v aus den Daten, zeitabhängig. Wirkt in 119 s nur bis x ≈ 12 100, also nicht auf das Gebiet hinter der letzten Spalte.
+- **Seitenränder:** offen lassen.
+- **Auslass (x_max):** p = 0 als Druckreferenz. Legt nur das Niveau fest, verhindert die Rampe nicht.
+- **Anfangsbedingung nur als Diagnose:** ein Lauf mit vollem Feld bei t₀. Liegt der Nachlauf dann richtig, fehlte Information und nicht Physik.
+- **Umsetzung:** `coords_bc`/`targets_bc` und `coords_ic`/`targets_ic` in `data.py`, je ein eigener Loss-Term mit eigenem Gewicht in `compute_loss`.
+
+## Reihenfolge
+1. **Auswertung bauen:** Skript für Hovmöller-Plot, Einflussmaske, p-Steigung und Ebenenmittel von u aus einem Checkpoint. Zusätzlich gegen das gefilterte Feld auswerten.
+2. **Baseline neu rechnen** mit der aktuellen Config, aber mehr Epochen. Dauer festlegen, sobald der Validierungsfehler flach ist, und danach für alle Läufe gleich lassen.
+3. **Kontinuitätstest** (`pde_weight_cont` 1 / 0,1 / 0), Gewicht für alles Weitere festlegen.
+4. **Diagnose-Lauf mit Anfangsbedingung.**
+5. **Strahlen, dann Rohdaten, dann Rauschen**, jeweils einzeln.
+6. **Einlass und Auslass-Druck.**
+7. **Abschlusstabelle:** Daten / + PDE / + PDE mit gewähltem Kontinuitätsgewicht / + Randbedingungen, je 3 Seeds. u und v mit L2 und NRMSE, nach Einflussmaske getrennt, dazu die p-Steigung.
+8. Setup einfrieren, Bericht schreiben.
+
+**Nächster Schritt: Punkt 1.** Als Test reicht zunächst ein kurzer Lauf, die Baseline kann danach parallel trainieren.
+
+Ergebnis für den Bericht: was das PINN rekonstruieren kann, wo nicht und warum.
+
+---
+
+# Älterer Stand
+
  Timebox ist je ein bis zwei Wochen, damit wärst du etwa im Februar bei einer belastbaren Forschungsfrage.
 
 | Blatt | Kernfrage | Code | Lesen |
@@ -44,8 +127,9 @@ Als Test, ob der Code auf beiden läuft, ist das gut. Als Test für Generalisier
 ## Kaltstart für die nächste Session
 In `train.py` `pde_weight` auf 0 setzen, Epochen auf 5000, starten.
 
-Soll ich den Fahrplan als Notiz im Projekt „wake modeling“ ablegen? In deine `plan.md` kann ich gerade nicht schreiben, die Verbindung zu deinem Rechner ist im Moment weg.
 ## Nächste Schritte (Stand 18.12.)
+**Überholt durch den Plan oben** (u. a. ist das Zeitfenster 119 s lang, nicht 60 s).
+
 Auslöser: Hinter den letzten Turbinen wird die Vorhersage fast konstant, weil dort keine Daten liegen. Ohne Daten (nur PDE) kommt eine komplett konstante Lösung heraus. Das ist erwartbar: Ohne Rand- und Anfangsbedingungen ist die Lösung nicht eindeutig, und eine gleichförmige Strömung erfüllt NS überall außer an den Rotoren.
 
 ### Feste Lidar-Strahlen statt zufälliger Punkte im Kegel (mit u und v)

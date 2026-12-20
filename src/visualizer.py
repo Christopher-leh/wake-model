@@ -221,3 +221,4 @@ def plot_3d_slice_comparison(
         )
 
     plot_comparison_and_residuals(X_2d, Y_2d, true_2d, pred_2d, save_path=save_path)
+
