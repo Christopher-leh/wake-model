@@ -45,3 +45,30 @@ Als Test, ob der Code auf beiden läuft, ist das gut. Als Test für Generalisier
 In `train.py` `pde_weight` auf 0 setzen, Epochen auf 5000, starten.
 
 Soll ich den Fahrplan als Notiz im Projekt „wake modeling“ ablegen? In deine `plan.md` kann ich gerade nicht schreiben, die Verbindung zu deinem Rechner ist im Moment weg.
+## Nächste Schritte (Stand 18.12.)
+Auslöser: Hinter den letzten Turbinen wird die Vorhersage fast konstant, weil dort keine Daten liegen. Ohne Daten (nur PDE) kommt eine komplett konstante Lösung heraus. Das ist erwartbar: Ohne Rand- und Anfangsbedingungen ist die Lösung nicht eindeutig, und eine gleichförmige Strömung erfüllt NS überall außer an den Rotoren.
+
+### Feste Lidar-Strahlen statt zufälliger Punkte im Kegel (mit u und v)
+- Parameter in Metern bzw. D statt in Gitterzellen: `n_beams`, Öffnungswinkel (`cone_angle`), `r_min`, `r_max`, `n_gates`. Der bisherige Kegel rechnet in Indizes, die Zellen sind aber nicht quadratisch (dx ≈ 18,4 m, dy ≈ 19,7 m).
+- Pro Turbine: θ_k = linspace(−cone_angle, cone_angle, n_beams), r_j = linspace(r_min, r_max, n_gates), Punkte x = x_c − r·cos θ (stromauf), y = y_c + r·sin θ.
+- Für alle Trainings-Zeitschritte dieselben Punkte, u und v per `RegularGridInterpolator` auf (x, y, t) holen.
+- `n_train` wird abgeleitet: 15 × n_beams × n_gates × n_t. Mit 5 × 10 sind das etwa 72k Punkte, die stark korreliert sind. Zum Verkleinern lieber die Messrate reduzieren (jeden k-ten Zeitschritt).
+- Punkte außerhalb des Gebiets verwerfen, Strahlen durch fremde Rotoren prüfen, Punktzahl beim Start ausgeben, Punkte über dem Feld plotten.
+- Alte Varianten behalten: `sampling = "cone" | "beams" | "random"`.
+- Später: nur die Geschwindigkeit entlang des Strahls als Messgröße (Gl. 4).
+
+### Rand- und Anfangsbedingungen
+- **Einlass (x_min):** u und v aus den Daten, zeitabhängig. Das ist realistisch (Lidar oder Mast vor dem Park).
+- **Seitenränder:** prüfen, ob der Ausschnitt in y das ganze LES-Gebiet ist (periodisch) oder nur ein Ausschnitt (Dirichlet aus Daten oder offen lassen).
+- **Auslass (x_max):** ∂u/∂x = 0 oder p = 0 als Druckreferenz.
+- **Achtung, Zeitskala:** Das Gebiet ist etwa 5500 m lang, das Zeitfenster etwa 60 s (`dt` = 0,5 s prüfen!). Der Einlass beeinflusst nur die ersten rund 600 m (etwa 5 D). Der Bereich weit hinter den letzten Turbinen hängt fast nur von der Anfangsbedingung ab. Die Einlass-Bedingung allein löst das Problem dort also nicht.
+- **Anfangsbedingung (t₀):** Das volle Feld ist unrealistisch, taugt aber als Test, ob die Physik ein Feld weitertragen kann. Realistischere Alternative: der Mean Flow als Startfeld.
+- **Umsetzung:** `coords_bc`/`targets_bc` und `coords_ic`/`targets_ic` in `data.py`, je ein eigener Loss-Term mit eigenem Gewicht in `compute_loss`.
+- **Test:** ein Lauf nur mit PDE plus Rand- und Anfangsbedingungen, ohne Daten. Bleibt er konstant, liegt das Problem an der PDE selbst: Kraftterm, nu_t oder die 2D-Kontinuität.
+- **Danach eventuell:** "Respecting causality" (Wang, Sankaran & Perdikaris, CMAME 2024). Das Residuum bei tᵢ wird mit exp(−ε Σ_{k<i} L_k) gewichtet, späte Zeiten zählen erst, wenn frühe gelöst sind. Das hilft nur mit einer Anfangsbedingung.
+
+### Reihenfolge
+1. Strahlen-Sampling
+2. Einlass-Randbedingung und Auslass-Druck
+3. Test nur mit Physik
+4. Ablation: Lidar / Lidar + PDE / Lidar + PDE + Rand- und Anfangsbedingungen, dabei auf den Bereich hinter den letzten Turbinen achten.
