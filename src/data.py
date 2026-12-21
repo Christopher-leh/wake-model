@@ -18,6 +18,39 @@ def normalize_data(values: np.array) -> np.array:
     return values_norm, values_min, values_max
 
 
+def sampling_from_config(config: dict) -> str:
+    """Alte Runs haben nur sampling_near_turbine (True/False) statt sampling."""
+    if "sampling" in config:
+        return config["sampling"]
+    return "cone" if config["sampling_near_turbine"] else "random"
+
+
+def lidar_beam_points(centers_m, t_idx, n_beams=13, opening_deg=42.0, r_min=30.0, r_max=540.0, dr=30.0, beams_per_snapshot=2
+):
+    """Messpunkte eines scannenden Lidars vor jeder Turbine (Blick stromauf, -x).
+
+    centers_m: (n_turb, 2) Turbinenzentren als (y, x) in Metern.
+    t_idx: Snapshot-Indizes, zu denen gemessen wird.
+    Pro Snapshot k misst jedes Lidar beams_per_snapshot Strahlen, der Scan läuft
+    über theta[(beams_per_snapshot * k + j) % n_beams]. Messpunkte von r_min bis r_max
+    im Abstand dr.
+    Rückgabe: (N, 3) mit Spalten x [m], y [m], k (Snapshot-Index, als float).
+    """
+    theta = np.deg2rad(np.linspace(-opening_deg / 2, opening_deg / 2, n_beams))
+    r = np.arange(r_min, r_max + dr / 2, dr)
+    samples = []
+    for k in t_idx:
+        for j in range(beams_per_snapshot):
+            theta_k = theta[(beams_per_snapshot * k + j) % n_beams]
+            for center in centers_m:
+                y_c, x_c = center  # in Metern
+                for r_i in r:
+                    x_lidar = x_c - r_i * np.cos(theta_k)
+                    y_lidar = y_c + r_i * np.sin(theta_k)
+                    samples.append([x_lidar, y_lidar, k])
+    return np.array(samples)
+
+
 class BasePINNData:
     """Dimensionsunabhängige Basisklasse für Daten.
 
@@ -180,7 +213,8 @@ class WakeData2Dtime(BasePINNData):
         gauss_filter: bool = False,
         cone_angle: float = np.pi / 8,  # Beispiel: 45 Grad Kegelwinkel
         radius: float = 50,  # Beispiel: Radius des Kegels (920 m in x und etwa 985 m in y.)
-        sampling_near_turbine: bool = True,  # Wenn True, werden die Trainingspunkte in der Nähe der Turbine gesampelt, sonst zufällig im gesamten Bereich
+        sampling: str = "cone",          # "cone" | "beams" | "random"
+        beams_per_snapshot: int = 2,
         interpolation: bool = True,  # Wenn True, werden die Datenpunkte für die Trainingsdaten interpoliert, sonst werden sie direkt aus den Daten genommen
         rotor_col_frac: float = 0.2,
     ) -> None:
@@ -192,7 +226,8 @@ class WakeData2Dtime(BasePINNData):
         self.dt = 0.5
         self.cone_angle = cone_angle
         self.radius = radius
-        self.sampling_near_turbine = sampling_near_turbine
+        self.sampling_near_turbine = sampling
+        self.beams_per_snapshot = beams_per_snapshot
         self.gauss_filter = gauss_filter
         self.interpolation = interpolation
         self.rotor_col_frac = rotor_col_frac
@@ -313,10 +348,11 @@ class WakeData2Dtime(BasePINNData):
         mask = F_mag > 0.05 * F_mag.max()  # Schwellwert, z.B. ein paar Prozent
         labels, n = ndimage.label(mask)  # n sollte 15 sein
         assert n == 15, f"Erwartet 15 Turbinen, gefunden {n}."
+        centers = ndimage.center_of_mass(F_mag, labels, range(1, n + 1))
+        centers_m = np.array([[np.interp(c[0], np.arange(len(y)), y), np.interp(c[1], np.arange(len(x)), x)] for c in centers])
 
-        # Datenpunkte: Kegel vor den Turbinen(~LIDAR) oder zufällig
-        if self.sampling_near_turbine:
-            centers = ndimage.center_of_mass(F_mag, labels, range(1, n + 1))
+        # Datenpunkte: Kegel vor den Turbinen, Lidar-Strahlen oder zufällig im ganzen Gebiet
+        if self.sampling_near_turbine == "cone":
             cone_mask = np.zeros_like(F_mag, dtype=bool)
             for center in centers:
                 center_y, center_x = int(center[0]), int(center[1])
@@ -337,11 +373,42 @@ class WakeData2Dtime(BasePINNData):
             idx = self.rng.choice(len(xs), size=self.n_train, replace=False)
             # -> xs[idx], ys[idx]
             x_data, y_data = xs[idx], ys[idx]
+            
+            t_data = self.rng.choice(train_t, size=self.n_train)
 
-        else:
+            coords_data = np.column_stack(
+                            [x_norm[x_data], y_norm[y_data], t_norm[t_data]]
+                        )
+            targets_data = np.column_stack(
+                [u_true[x_data, y_data, t_data], v_true[x_data, y_data, t_data]]
+            )
+
+            
+
+        elif self.sampling_near_turbine == "beams":
+            samples = lidar_beam_points(centers_m, train_t, n_beams=13, opening_deg=42.0, r_min=30.0, r_max=540.0, dr=30.0, beams_per_snapshot=self.beams_per_snapshot)
+
+            uv_true = np.stack([u_true, v_true], axis=-1)        # (x, y, t, 2)
+            interp = RegularGridInterpolator((x, y, np.arange(n_t)), uv_true)
+
+            targets_data = interp(samples)
+            coords_data = np.column_stack([np.interp(samples[:, 0], x, x_norm), np.interp(samples[:, 1], y, y_norm), t_norm[samples[:, 2].astype(int)]])
+        
+        elif self.sampling_near_turbine == "random":
             x_data = self.rng.integers(0, len(x), size=self.n_train)
             y_data = self.rng.integers(0, len(y), size=self.n_train)
-        t_data = self.rng.choice(train_t, size=self.n_train)
+            t_data = self.rng.choice(train_t, size=self.n_train)
+            
+            coords_data = np.column_stack(
+                            [x_norm[x_data], y_norm[y_data], t_norm[t_data]]
+                        )
+            targets_data = np.column_stack(
+                [u_true[x_data, y_data, t_data], v_true[x_data, y_data, t_data]]
+            )
+
+    
+        else:
+            raise ValueError(f"Unbekanntes sampling: {self.sampling_near_turbine!r} (erlaubt: cone, beams, random)")
 
         # sample collocation points also around turbine
         rotor = ndimage.binary_dilation(
@@ -397,12 +464,8 @@ class WakeData2Dtime(BasePINNData):
 
         self._build_tensors(
             coords_col=coords_col,  # <- nicht mehr np.column_stack([x_norm[x_col], ...])
-            coords_data=np.column_stack(
-                [x_norm[x_data], y_norm[y_data], t_norm[t_data]]
-            ),
-            targets_data=np.column_stack(
-                [u_true[x_data, y_data, t_data], v_true[x_data, y_data, t_data]]
-            ),
+            coords_data = coords_data,
+            targets_data = targets_data,
             pde_terms=np.column_stack(
                 [f_x, f_y, nu_t]
             ),  # <- nicht mehr force_x[x_col, y_col, t_col] usw.

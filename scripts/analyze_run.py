@@ -26,7 +26,7 @@ from scipy import ndimage
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from src.data import L_REF, U_REF, WakeData2Dtime
+from src.data import L_REF, U_REF, WakeData2Dtime, sampling_from_config
 from src.models import Pinn2D
 
 U_ADV = 9.6  # Advektionsgeschwindigkeit [m/s], aus den LES-Daten bestimmt
@@ -46,12 +46,13 @@ def load_run(run_dir: Path, ckpt_name: str, device: str):
         data_dir="data",
         device=device,
         rng=np.random.default_rng(config["seed"]),
+        sampling=sampling_from_config(config),
+        beams_per_snapshot=config.get("beams_per_snapshot", 2),
         **{
             k: config[k]
             for k in (
                 "z_index", "n_train", "n_col", "cone_angle", "radius",
-                "sampling_near_turbine", "gauss_filter", "interpolation",
-                "rotor_col_frac",
+                "gauss_filter", "interpolation", "rotor_col_frac",
             )
         },
     )

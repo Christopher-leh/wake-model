@@ -14,7 +14,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from src.data import WakeData2Dtime
+from src.data import WakeData2Dtime, sampling_from_config
 from src.models import Pinn2D
 from src.problems import NS2DtimePINN
 from src.visualizer import plot_time_slices
@@ -39,7 +39,8 @@ data = WakeData2Dtime(
     rng=rng,
     cone_angle=config["cone_angle"],
     radius=config["radius"],
-    sampling_near_turbine=config["sampling_near_turbine"],
+    sampling=sampling_from_config(config),
+    beams_per_snapshot=config.get("beams_per_snapshot", 2),
     gauss_filter=config["gauss_filter"],
     interpolation=config["interpolation"],
     rotor_col_frac=config["rotor_col_frac"],

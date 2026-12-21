@@ -43,7 +43,8 @@ if __name__ == "__main__":
         "n_col": 100000,
         "cone_angle": np.pi / 8,  # Beispiel: 45 Grad Kegelwinkel
         "radius": 20,  # Beispiel: Radius 50 des Kegels (920 m in x und etwa 985 m in y.)
-        "sampling_near_turbine": True,  # Wenn True, werden die Trainingspunkte in der Nähe der Turbine gesampelt, sonst zufällig im gesamten Bereich
+        "sampling": "beams",  # "cone": zufällig im Kegel vor den Turbinen, "beams": feste Lidar-Strahlen, "random": im ganzen Gebiet
+        "beams_per_snapshot": 2,  # Strahlen pro Snapshot und Lidar (nur bei sampling="beams"; 2 = 0,5 s pro Strahl wie im Paper)
         "gauss_filter": True,  # Wenn True, wird ein Gauß-Filter auf die Trainingsdaten angewendet, um Rauschen zu reduzieren
         "interpolation": True,  # Wenn True, werden die Trainingsdaten auf ein feineres Gitter interpoliert
         "rotor_col_frac": 0.2,  # Anteil der collocation points in der Nähe der Turbine
@@ -92,7 +93,8 @@ if __name__ == "__main__":
             rng=rng,
             cone_angle=config["cone_angle"],
             radius=config["radius"],
-            sampling_near_turbine=config["sampling_near_turbine"],
+            sampling=config["sampling"],
+            beams_per_snapshot=config["beams_per_snapshot"],
             gauss_filter=config["gauss_filter"],
             interpolation=config["interpolation"],
             rotor_col_frac=config["rotor_col_frac"],
