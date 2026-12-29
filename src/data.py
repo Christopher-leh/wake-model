@@ -217,6 +217,7 @@ class WakeData2Dtime(BasePINNData):
         beams_per_snapshot: int = 2,
         interpolation: bool = True,  # Wenn True, werden die Datenpunkte für die Trainingsdaten interpoliert, sonst werden sie direkt aus den Daten genommen
         rotor_col_frac: float = 0.2,
+        vertical_terms: bool = False,  # Wenn True, kommt ∂w/∂z aus den Ebenen darüber und darunter in die Kontinuität (Orakel aus der LES)
     ) -> None:
         super().__init__(device=device, rng=rng)
         self.data_dir = Path(data_dir)
@@ -231,20 +232,21 @@ class WakeData2Dtime(BasePINNData):
         self.gauss_filter = gauss_filter
         self.interpolation = interpolation
         self.rotor_col_frac = rotor_col_frac
+        self.vertical_terms = vertical_terms
 
         self._load_data()
 
-    def _load_snapshots(self, prefix: str) -> tuple[np.ndarray, np.ndarray]:
+    def _load_snapshots(self, prefix: str, z_index: int) -> tuple[np.ndarray, np.ndarray]:
         """Lädt alle <prefix>_t*.h5, gibt (snapshots, field) zurück.
-        field-Shape: (n_t, y, x, n_comp) – nur die Ebene self.z_index."""
+        field-Shape: (n_t, y, x, n_comp) – nur die Ebene z_index."""
         snapshots, fields = [], []
         for path in sorted(self.data_dir.glob(f"{prefix}_t*.h5")):
             with h5py.File(path, "r") as f:
                 for key in sorted(k for k in f if k.startswith(f"{prefix}_")):
                     snapshots.append(int(key.split("_")[1]))  # velocity_0013 -> 13
                     fields.append(
-                        f[key][self.z_index, :, :, :]
-                    )  # nur die Ebene self.z_index
+                        f[key][z_index, :, :, :]
+                    )  # nur die Ebene z_index
         return np.array(snapshots), np.stack(fields)
 
     def _grid_batch(self, t_ids, u, v, p) -> dict:
@@ -259,14 +261,22 @@ class WakeData2Dtime(BasePINNData):
         )
 
     def _load_data(self) -> None:
-        t_snap, vel = self._load_snapshots("velocity")  # vel: (n_t, y, x, 3)
-        t_snap_p, pres = self._load_snapshots("pressure")  # pres: (n_t, y, x, 1)
-        t_snap_f, force = self._load_snapshots("force")
-        t_snap_visc, visc = self._load_snapshots("sgsviscosity")
+        t_snap, vel = self._load_snapshots("velocity", self.z_index)  # vel: (n_t, y, x, 3)
+        t_snap_p, pres = self._load_snapshots("pressure", self.z_index)  # pres: (n_t, y, x, 1)
+        t_snap_f, force = self._load_snapshots("force", self.z_index)
+        t_snap_visc, visc = self._load_snapshots("sgsviscosity", self.z_index)
 
         with h5py.File(self.data_dir / "velocity_t0001.h5", "r") as data_file:
             x = np.asarray(data_file["xcoor"], dtype=np.float32)
             y = np.asarray(data_file["ycoor"], dtype=np.float32)
+            z = np.asarray(data_file["zcoor"], dtype=np.float32)
+
+        if self.vertical_terms:
+            # ∂w/∂z per zentraler Differenz aus den Ebenen darüber und darunter
+            _, vel_above = self._load_snapshots("velocity", self.z_index + 1)
+            _, vel_below = self._load_snapshots("velocity", self.z_index - 1)
+            dz = z[self.z_index + 1] - z[self.z_index - 1]  # 10 m bei z_index 17
+            w_z = (vel_above[:, :, :, 2] - vel_below[:, :, :, 2]) / dz  # (n_t, y, x)
         t = (t_snap - t_snap[0]) * self.dt
         n_t = len(t)
         t_idx = np.arange(n_t)  # Indexe der Zeitschritte, die wir verwenden
@@ -281,6 +291,9 @@ class WakeData2Dtime(BasePINNData):
             pres = ndimage.gaussian_filter(pres, sigma=sigma)  # nur in x,y glätten
             visc = ndimage.gaussian_filter(visc, sigma=sigma)  # nur in x,y glätten
             force = ndimage.gaussian_filter(force, sigma=sigma)  # nur in x,y glätten
+            if self.vertical_terms:
+                # w_z hat keine Komponenten-Achse -> nur die ersten drei sigma-Werte
+                w_z = ndimage.gaussian_filter(w_z, sigma=sigma[:3])  # nur in x,y glätten
 
         # zwischenschritte auslassen, für validierung und test
         val_t = t_idx[5::10]  # alle 10 Zeitschritte ab dem 5. für Validierung
@@ -303,6 +316,8 @@ class WakeData2Dtime(BasePINNData):
         pres_dim = pres / (U_REF**2)
         force_dim = force_pad / (U_REF**2 / L_REF)
         visc_dim = visc / (U_REF * L_REF)
+        if self.vertical_terms:
+            wz_dim = (w_z * L_REF / U_REF).T  # (n_t, y, x) -> (x, y, n_t) wie die anderen Felder
 
         self.ref = {
             "L_REF": L_REF,
@@ -450,6 +465,9 @@ class WakeData2Dtime(BasePINNData):
                 coords_col
             )
             nu_t = RegularGridInterpolator(grid, visc, method="linear")(coords_col)
+
+            if self.vertical_terms:
+                w_z_col = RegularGridInterpolator(grid, wz_dim, method="linear")(coords_col)
         else:
             x_col = np.concatenate(
                 [self.rng.integers(0, len(x), size=n_uni), xs_r[i_rot]]
@@ -461,14 +479,18 @@ class WakeData2Dtime(BasePINNData):
             f_x = force_x[x_col, y_col, t_col]
             f_y = force_y[x_col, y_col, t_col]
             nu_t = visc[x_col, y_col, t_col]
+            if self.vertical_terms:
+                w_z_col = wz_dim[x_col, y_col, t_col]
+
+        # Immer 4 Spalten, damit physics.py nicht unterscheiden muss: ohne Term ist w_z = 0
+        if not self.vertical_terms:
+            w_z_col = np.zeros(len(coords_col))
 
         self._build_tensors(
-            coords_col=coords_col,  # <- nicht mehr np.column_stack([x_norm[x_col], ...])
-            coords_data = coords_data,
-            targets_data = targets_data,
-            pde_terms=np.column_stack(
-                [f_x, f_y, nu_t]
-            ),  # <- nicht mehr force_x[x_col, y_col, t_col] usw.
+            coords_col=coords_col,
+            coords_data=coords_data,
+            targets_data=targets_data,
+            pde_terms=np.column_stack([f_x, f_y, nu_t, w_z_col]),
         )
 
         # Validierung (Modellauswahl) und Test (finaler Vergleich) auf zurückgehaltenen Zeitschritten

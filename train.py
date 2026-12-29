@@ -49,6 +49,7 @@ if __name__ == "__main__":
         "interpolation": True,  # Wenn True, werden die Trainingsdaten auf ein feineres Gitter interpoliert
         "rotor_col_frac": 0.2,  # Anteil der collocation points in der Nähe der Turbine
         "monitor": "val_nrmse_uv",  # Validierungsmetrik für das beste Modell
+        "vertical_terms": True,  # ∂w/∂z aus den Ebenen darüber und darunter in die Kontinuität (Orakel aus der LES)
     }
 
     rng = np.random.default_rng(config["seed"])
@@ -98,6 +99,7 @@ if __name__ == "__main__":
             gauss_filter=config["gauss_filter"],
             interpolation=config["interpolation"],
             rotor_col_frac=config["rotor_col_frac"],
+            vertical_terms=config["vertical_terms"],
         )
         model = Pinn2D(in_dim=3, **model_kwargs).to(device)
         problem = NS2DtimePINN(

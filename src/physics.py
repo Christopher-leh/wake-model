@@ -80,7 +80,8 @@ def NS2Dtime(
     t = coords_col[:, 2:3].detach().requires_grad_(True)
     f_x = pde_terms[:, 0:1].detach().requires_grad_(False)
     f_y = pde_terms[:, 1:2].detach().requires_grad_(False)  
-    nu_t = pde_terms[:, 2:3].detach().requires_grad_(False)  
+    nu_t = pde_terms[:, 2:3].detach().requires_grad_(False)
+    w_z = pde_terms[:, 3:4].detach().requires_grad_(False)  
 
     out = model(torch.cat([x, y, t], dim=1))
     u, v, p = out[:, 0:1], out[:, 1:2], out[:, 2:3]
@@ -130,6 +131,6 @@ def NS2Dtime(
 
     res_mom_x = u_t + u * u_x + v * u_y + p_x - (nu + nu_t) * (u_xx + u_yy) - f_x #rho bei kraft und pressure wahrscheinlich schon eingerechten, prüfen! ja ist es!
     res_mom_y = v_t + u * v_x + v * v_y + p_y - (nu + nu_t) * (v_xx + v_yy) - f_y #hier ist nu_t keine konstante mehr, darf also eigentlich nicht rausgezogen werden, macht aber kaum unterschied
-    res_cont = u_x + v_y
+    res_cont = u_x + v_y + w_z  # w_z = ∂w/∂z aus den LES-Daten (0, wenn vertical_terms aus)
 
     return res_mom_x, res_mom_y, res_cont
