@@ -218,6 +218,7 @@ class WakeData2Dtime(BasePINNData):
         interpolation: bool = True,  # Wenn True, werden die Datenpunkte für die Trainingsdaten interpoliert, sonst werden sie direkt aus den Daten genommen
         rotor_col_frac: float = 0.2,
         vertical_terms: bool = False,  # Wenn True, kommt ∂w/∂z aus den Ebenen darüber und darunter in die Kontinuität (Orakel aus der LES)
+        vertical_momentum: bool = False,  # Wenn True, kommen w·∂u/∂z und w·∂v/∂z in die Impulsgleichungen (Orakel aus der LES)
     ) -> None:
         super().__init__(device=device, rng=rng)
         self.data_dir = Path(data_dir)
@@ -233,6 +234,9 @@ class WakeData2Dtime(BasePINNData):
         self.interpolation = interpolation
         self.rotor_col_frac = rotor_col_frac
         self.vertical_terms = vertical_terms
+        self.vertical_momentum = vertical_momentum
+        if vertical_momentum and not vertical_terms:
+            raise ValueError("vertical_momentum braucht vertical_terms=True")
 
         self._load_data()
 
@@ -277,6 +281,11 @@ class WakeData2Dtime(BasePINNData):
             _, vel_below = self._load_snapshots("velocity", self.z_index - 1)
             dz = z[self.z_index + 1] - z[self.z_index - 1]  # 10 m bei z_index 17
             w_z = (vel_above[:, :, :, 2] - vel_below[:, :, :, 2]) / dz  # (n_t, y, x)
+            if self.vertical_momentum:
+                w = vel[:, :, :, 2]  # (n_t, y, x), noch ungefiltert: erst multiplizieren, dann filtern
+                w_uz = w * (vel_above[:, :, :, 0] - vel_below[:, :, :, 0]) / dz
+                w_vz = w * (vel_above[:, :, :, 1] - vel_below[:, :, :, 1]) / dz
+
         t = (t_snap - t_snap[0]) * self.dt
         n_t = len(t)
         t_idx = np.arange(n_t)  # Indexe der Zeitschritte, die wir verwenden
@@ -294,6 +303,9 @@ class WakeData2Dtime(BasePINNData):
             if self.vertical_terms:
                 # w_z hat keine Komponenten-Achse -> nur die ersten drei sigma-Werte
                 w_z = ndimage.gaussian_filter(w_z, sigma=sigma[:3])  # nur in x,y glätten
+                if self.vertical_momentum:
+                    w_uz = ndimage.gaussian_filter(w_uz, sigma=sigma[:3])
+                    w_vz = ndimage.gaussian_filter(w_vz, sigma=sigma[:3])
 
         # zwischenschritte auslassen, für validierung und test
         val_t = t_idx[5::10]  # alle 10 Zeitschritte ab dem 5. für Validierung
@@ -317,6 +329,9 @@ class WakeData2Dtime(BasePINNData):
         force_dim = force_pad / (U_REF**2 / L_REF)
         visc_dim = visc / (U_REF * L_REF)
         if self.vertical_terms:
+            if self.vertical_momentum:
+                w_uz_dim = (w_uz * L_REF / U_REF**2).T  # (n_t, y, x) -> (x, y, n_t) wie die anderen Felder
+                w_vz_dim = (w_vz * L_REF / U_REF**2).T  # (n_t, y, x) -> (x, y, n_t) wie die anderen Felder
             wz_dim = (w_z * L_REF / U_REF).T  # (n_t, y, x) -> (x, y, n_t) wie die anderen Felder
 
         self.ref = {
@@ -468,6 +483,9 @@ class WakeData2Dtime(BasePINNData):
 
             if self.vertical_terms:
                 w_z_col = RegularGridInterpolator(grid, wz_dim, method="linear")(coords_col)
+                if self.vertical_momentum:
+                    w_uz_col = RegularGridInterpolator(grid, w_uz_dim, method="linear")(coords_col)
+                    w_vz_col = RegularGridInterpolator(grid, w_vz_dim, method="linear")(coords_col)
         else:
             x_col = np.concatenate(
                 [self.rng.integers(0, len(x), size=n_uni), xs_r[i_rot]]
@@ -481,16 +499,22 @@ class WakeData2Dtime(BasePINNData):
             nu_t = visc[x_col, y_col, t_col]
             if self.vertical_terms:
                 w_z_col = wz_dim[x_col, y_col, t_col]
+                if self.vertical_momentum:
+                    w_uz_col = w_uz_dim[x_col, y_col, t_col]
+                    w_vz_col = w_vz_dim[x_col, y_col, t_col]
 
-        # Immer 4 Spalten, damit physics.py nicht unterscheiden muss: ohne Term ist w_z = 0
+        # Immer 6 Spalten, damit physics.py nicht unterscheiden muss: abgeschaltete Terme sind 0
         if not self.vertical_terms:
             w_z_col = np.zeros(len(coords_col))
+        if not self.vertical_momentum:
+            w_uz_col = np.zeros(len(coords_col))
+            w_vz_col = np.zeros(len(coords_col))
 
         self._build_tensors(
             coords_col=coords_col,
             coords_data=coords_data,
             targets_data=targets_data,
-            pde_terms=np.column_stack([f_x, f_y, nu_t, w_z_col]),
+            pde_terms=np.column_stack([f_x, f_y, nu_t, w_z_col, w_uz_col, w_vz_col]),
         )
 
         # Validierung (Modellauswahl) und Test (finaler Vergleich) auf zurückgehaltenen Zeitschritten

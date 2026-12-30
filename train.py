@@ -50,6 +50,7 @@ if __name__ == "__main__":
         "rotor_col_frac": 0.2,  # Anteil der collocation points in der Nähe der Turbine
         "monitor": "val_nrmse_uv",  # Validierungsmetrik für das beste Modell
         "vertical_terms": True,  # ∂w/∂z aus den Ebenen darüber und darunter in die Kontinuität (Orakel aus der LES)
+        "vertical_momentum": True,  # w·∂u/∂z und w·∂v/∂z in die Impulsgleichungen (Orakel aus der LES)
     }
 
     rng = np.random.default_rng(config["seed"])
@@ -100,6 +101,7 @@ if __name__ == "__main__":
             interpolation=config["interpolation"],
             rotor_col_frac=config["rotor_col_frac"],
             vertical_terms=config["vertical_terms"],
+            vertical_momentum=config["vertical_momentum"],
         )
         model = Pinn2D(in_dim=3, **model_kwargs).to(device)
         problem = NS2DtimePINN(
